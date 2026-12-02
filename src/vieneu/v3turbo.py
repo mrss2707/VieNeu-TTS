@@ -840,6 +840,165 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             results.append(self._apply_watermark(joined) if apply_watermark else joined)
         return results
 
+    # ── Mixed-voice batching (one voice per item) ────────────────────────────
+    @staticmethod
+    def _ref_frames(ref_codes: Any) -> int:
+        """Number of reference-code frames in a prompt (0 when there are none)."""
+        if ref_codes is None:
+            return 0
+        try:
+            return int(np.asarray(ref_codes).shape[0])
+        except (TypeError, ValueError, IndexError):
+            return 0
+
+    def _infer_chunks_multi(
+        self,
+        chunks: List[str],
+        refs: List[Tuple[np.ndarray, Optional[np.ndarray]]],
+        use_ref_codes: bool,
+        batch_size: int,
+        sampling: dict,
+    ) -> List[np.ndarray]:
+        """Like ``_infer_chunks`` but every chunk carries its OWN ``(speaker_emb, ref_codes)``.
+
+        ``refs[i]`` is the voice of ``chunks[i]``. The batch engine already takes the
+        reference per request (``V3TurboBatchEngine._prompt_embeds``), so chunks of
+        different voices share forward steps. Groups are formed over chunks sorted by the
+        REAL prompt length = reference-code frames + phoneme length (not phonemes only):
+        voices with long and short references then do not share a group, which keeps
+        left-padding low. Without a batch engine (CPU/ONNX) each chunk runs through the
+        single-sequence engine in input order. Output order always matches ``chunks``.
+        """
+        n = len(chunks)
+        if len(refs) != n:
+            raise ValueError("refs must have one (speaker_emb, ref_codes) per chunk")
+        engine = self._get_batch_engine() if (batch_size > 1 and n > 1) else None
+        if engine is None and self._fused_available():
+            engine = self._get_batch_engine()
+        phs = [phonemize_text_with_emotions(c) for c in chunks]
+
+        if engine is None:
+            return [
+                self.engine.infer(
+                    phonemes=phs[j], speaker_emb=refs[j][0], ref_codes=refs[j][1],
+                    use_ref_codes=use_ref_codes,
+                    **_cap_frames(sampling, max_expected_frames(phs[j])),
+                )
+                for j in range(n)
+            ]
+
+        def prompt_len(j: int) -> int:
+            ref = refs[j][1] if use_ref_codes else None
+            return self._ref_frames(ref) + len(phs[j])
+
+        order = sorted(range(n), key=prompt_len)
+        wavs: List[Optional[np.ndarray]] = [None] * n
+        for i in range(0, n, batch_size):
+            idxs = order[i:i + batch_size]
+            reqs = [{
+                "phonemes": phs[j],
+                "speaker_emb": refs[j][0], "ref_codes": refs[j][1],
+                "use_ref_codes": use_ref_codes,
+            } for j in idxs]
+            group_cap = max(max_expected_frames(phs[j]) for j in idxs)
+            outs = engine.generate_batch(reqs, **_cap_frames(sampling, group_cap))
+            if len(outs) != len(idxs):
+                raise RuntimeError(f"batch engine returned {len(outs)} waveforms for {len(idxs)} requests")
+            for j, w in zip(idxs, outs):
+                wavs[j] = w
+        return wavs  # type: ignore[return-value]
+
+    def infer_batch_items(
+        self,
+        items: List[dict],
+        *,
+        temperature: float = 0.8,
+        top_k: int = 25,
+        top_p: float = 0.95,
+        max_new_frames: int = 300,
+        repetition_penalty: float = 1.2,
+        repetition_window: int = DEFAULT_REP_WINDOW,
+        max_chars: int = 256,
+        batch_size: Optional[int] = None,
+        denoise: bool = True,
+        use_ref_codes: bool = True,
+    ) -> List[np.ndarray]:
+        """Synthesize many items, each with its OWN voice and watermark switch.
+
+        ``items[i]`` = ``{"text": str, "voice": str | dict | None, "ref_audio": path | None,
+        "apply_watermark": bool}`` (``apply_watermark`` defaults to True, like ``infer``).
+        Returns one waveform per item, in input order.
+
+        Sampling parameters are shared by the whole batch (they are scalars of the batched
+        forward and part of the CUDA-graph key). Each item's voice is resolved once per
+        call (``_resolve_ref``; cloned clips are also memoised across calls). On the
+        PyTorch/GPU backend the chunks of every item are batched together, each chunk
+        with its own item's reference (see ``_infer_chunks_multi``). On CPU/ONNX, or with
+        ``batch_size == 1``, items run one after another exactly like ``infer``.
+
+        A bad voice raises (``ValueError``) before any synthesis starts; callers that
+        need per-item isolation resolve voices first (the SaiTTS worker does).
+        """
+        if not items:
+            return []
+        bs = self.max_batch_size if batch_size is None else max(1, int(batch_size))
+        sampling = dict(
+            temperature=temperature, top_k=top_k, top_p=top_p,
+            max_new_frames=max_new_frames, repetition_penalty=repetition_penalty,
+            repetition_window=repetition_window,
+        )
+
+        resolved: Dict[tuple, Tuple[np.ndarray, Optional[np.ndarray]]] = {}
+        refs: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+        for it in items:
+            voice, ref_audio = it.get("voice"), it.get("ref_audio")
+            if ref_audio is not None:
+                key: tuple = ("ref", str(ref_audio))
+            elif isinstance(voice, str):
+                key = ("name", voice)
+            elif isinstance(voice, dict):
+                key = ("dict", id(voice))   # items keep the dict alive for the whole call
+            else:
+                key = ("default",)
+            if key not in resolved:
+                resolved[key] = self._resolve_ref(voice, ref_audio, denoise, use_ref_codes)
+            refs.append(resolved[key])
+
+        empty = np.array([], dtype=np.float32)
+
+        def finish(wavs: List[np.ndarray], gaps: Any, it: dict) -> np.ndarray:
+            if not wavs:
+                return empty
+            joined = join_audio_chunks(wavs, self.sample_rate, silence_ps=gaps_to_silence(gaps))
+            return self._apply_watermark(joined) if it.get("apply_watermark", True) else joined
+
+        split = [normalize_to_chunks_v3_with_gaps(it.get("text") or "", max_chars=max_chars) for it in items]
+
+        if bs == 1 or self._get_batch_engine() is None:
+            # CPU/ONNX or batching disabled: per item, same path as ``infer``.
+            out: List[np.ndarray] = []
+            for it, (chunks, gaps), (spk, codes) in zip(items, split, refs):
+                wavs = self._infer_chunks(chunks, spk, codes, use_ref_codes, bs, sampling) if chunks else []
+                out.append(finish(wavs, gaps, it))
+            return out
+
+        flat_chunks: List[str] = []
+        flat_refs: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+        owner: List[int] = []
+        for ii, (chunks, _gaps) in enumerate(split):
+            for c in chunks:
+                flat_chunks.append(c)
+                flat_refs.append(refs[ii])
+                owner.append(ii)
+        if not flat_chunks:
+            return [empty for _ in items]
+
+        flat_wavs = self._infer_chunks_multi(flat_chunks, flat_refs, use_ref_codes, bs, sampling)
+        grouped: List[List[np.ndarray]] = [[] for _ in items]
+        for w, ii in zip(flat_wavs, owner):
+            grouped[ii].append(w)
+        return [finish(grouped[ii], split[ii][1], items[ii]) for ii in range(len(items))]
+
     def close(self) -> None:
         if self._stream_sched is not None:
             self._stream_sched.close()
